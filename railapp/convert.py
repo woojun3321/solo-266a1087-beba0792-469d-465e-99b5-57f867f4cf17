@@ -8,6 +8,7 @@ Parsing rules (whole batch is rejected together):
   * integer columns must contain canonical base-10 integers
 """
 
+import codecs
 import csv
 import hashlib
 import io
@@ -165,6 +166,277 @@ def parse_csv_bytes(raw):
     parsed = ParsedCsv(header, rows, raw, delimiter)
     parsed.header_line = header_line
     return parsed
+
+
+# ----------------------------------------------------------------------
+# correction sheets
+# ----------------------------------------------------------------------
+CORRECTION_ID_COLUMN = "ticket_id"
+CORRECTION_AMOUNT_COLUMN = "amount"
+_CORRECTION_COLUMNS = (CORRECTION_ID_COLUMN, CORRECTION_AMOUNT_COLUMN)
+
+
+class CorrectionProblem(Exception):
+    """A correction sheet rejected as a whole.
+
+    ``issues`` names every implicated ticket (file line, ticket id and a
+    stable reason code) so the operator can fix exactly those rows.
+    """
+
+    def __init__(self, kind, message, issues=None):
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+        self.issues = list(issues or [])
+
+    @property
+    def ticket_ids(self):
+        return sorted(
+            {issue["ticket_id"] for issue in self.issues if issue.get("ticket_id")}
+        )
+
+    def to_dict(self):
+        return {
+            "kind": self.kind,
+            "message": self.message,
+            "ticket_ids": self.ticket_ids,
+            "issues": self.issues,
+        }
+
+
+def _sheet_issue(line, ticket_id, reason, message):
+    return {
+        "line": line,
+        "ticket_id": ticket_id,
+        "reason": reason,
+        "message": message,
+    }
+
+
+def parse_corrections(raw):
+    """Parse a correction CSV containing exactly ``ticket_id`` and ``amount``.
+
+    Amounts are integer cents, canonicalised the same way downstream integer
+    columns are.  Any blank / duplicated ticket id or non-integer amount
+    rejects the whole sheet; the returned list is otherwise ordered as in the
+    file.
+    """
+    parsed = parse_csv_bytes(raw)
+
+    missing = [name for name in _CORRECTION_COLUMNS if name not in parsed.header]
+    extra = [name for name in parsed.header if name not in _CORRECTION_COLUMNS]
+    if missing or extra:
+        raise CorrectionProblem(
+            "bad_header",
+            "更正 CSV 必须且只能包含 ticket_id、amount 两列",
+            [
+                _sheet_issue(parsed.header_line, None, "bad_header",
+                       "更正 CSV 表头必须是 ticket_id,amount")
+            ],
+        )
+
+    id_pos = parsed.header.index(CORRECTION_ID_COLUMN)
+    amount_pos = parsed.header.index(CORRECTION_AMOUNT_COLUMN)
+
+    if not parsed.rows:
+        raise CorrectionProblem("empty_correction", "更正 CSV 没有数据行", [])
+
+    records = []
+    for line_no, fields in parsed.rows:
+        ticket_id = fields[id_pos].strip()
+        raw_amount = fields[amount_pos]
+        records.append((line_no, ticket_id, raw_amount, _normalise_int(raw_amount)))
+
+    counts = Counter(ticket for _line, ticket, _raw, _amount in records if ticket)
+    issues = []
+    items = []
+    for line_no, ticket_id, raw_amount, amount in records:
+        if not ticket_id:
+            issues.append(_sheet_issue(line_no, None, "missing_ticket_id", "票号为空"))
+        if amount is None:
+            issues.append(
+                _sheet_issue(
+                    line_no,
+                    ticket_id or None,
+                    "invalid_amount",
+                    f"金额必须是整数分，收到 {raw_amount[:100]!r}",
+                )
+            )
+        if ticket_id and counts[ticket_id] > 1:
+            issues.append(
+                _sheet_issue(
+                    line_no,
+                    ticket_id,
+                    "duplicate_ticket_id",
+                    f"票号 {ticket_id} 在更正表中出现 {counts[ticket_id]} 次",
+                )
+            )
+        if ticket_id and amount is not None:
+            items.append({"ticket_id": ticket_id, "amount": amount, "line": line_no})
+
+    if issues:
+        issues.sort(key=lambda issue: (issue["line"] is None, issue["line"] or 0))
+        raise CorrectionProblem(
+            "invalid_correction",
+            "更正表存在问题票号，整表拒绝",
+            issues,
+        )
+    return items
+
+
+class CorrectionsPage:
+    """A published original prepared for ticket-level amount corrections.
+
+    ``counts`` lets callers require that a ticket appears exactly once;
+    ``amounts`` is ``None`` for a ticket whose amount was not an integer, so
+    such a ticket can never be matched to (or verified against) a correction.
+    """
+
+    def __init__(self, day, rev, parsed, amounts, counts, passengers, entries):
+        self.day = day
+        self.rev = rev
+        self.parsed = parsed
+        self.amounts = amounts
+        self.counts = counts
+        self.passengers = passengers
+        self.entries = entries
+
+
+def corrections_page(day, rev, parsed):
+    """Build a correction view of an original, or ``None`` if it lacks columns.
+
+    Only the presence of ``ticket_id``, ``passenger_id`` and ``amount`` is
+    required; individual ticket counts and integer-ness are exposed so the
+    correction flow can reject exactly the implicated tickets.
+    """
+    required = (CORRECTION_ID_COLUMN, CORRECTION_AMOUNT_COLUMN, "passenger_id")
+    if any(name not in parsed.header for name in required):
+        return None
+    id_pos = parsed.header.index(CORRECTION_ID_COLUMN)
+    amount_pos = parsed.header.index(CORRECTION_AMOUNT_COLUMN)
+    pass_pos = parsed.header.index("passenger_id")
+    amounts = {}
+    counts = Counter()
+    passengers = {}
+    entries = []
+    for line_no, fields in parsed.rows:
+        ticket_id = fields[id_pos].strip()
+        if not ticket_id:
+            continue
+        amount = _normalise_int(fields[amount_pos])
+        counts[ticket_id] += 1
+        amounts[ticket_id] = amount
+        passengers[ticket_id] = fields[pass_pos]
+        entries.append(
+            {
+                "ticket_id": ticket_id,
+                "line": line_no,
+                "passenger_id": fields[pass_pos],
+                "amount": amount,
+                "duplicate": False,
+            }
+        )
+    for entry in entries:
+        entry["duplicate"] = counts[entry["ticket_id"]] > 1
+    return CorrectionsPage(day, rev, parsed, amounts, counts, passengers, entries)
+
+
+def rewrite_amounts(parsed, new_amounts):
+    """Rewrite a raw ticket CSV, changing only the selected amounts.
+
+    The uploaded bytes are edited in place so untouched records keep their
+    exact formatting and line endings.  Only the ``amount`` *field* of a
+    selected record is replaced (with its canonical integer form); the rest
+    of the record, including any quoting, stays byte-identical.
+
+    ``parse_csv_bytes`` rejects blank physical lines, so records are
+    contiguous and each record's span can be derived from its ending line.
+    """
+    id_pos = parsed.header.index(CORRECTION_ID_COLUMN)
+    amount_pos = parsed.header.index(CORRECTION_AMOUNT_COLUMN)
+    data = parsed.raw_bytes
+    prefix = b""
+    if data.startswith(codecs.BOM_UTF8):
+        prefix = codecs.BOM_UTF8
+        data = data[len(codecs.BOM_UTF8):]
+    line_ends = [match.end() for match in re.finditer(br"\r\n|\n", data)]
+    delimiter = parsed.delimiter.encode("utf-8")
+
+    replacements = []
+    previous_end_line = parsed.header_line
+    for line_no, fields in parsed.rows:
+        ticket_id = fields[id_pos].strip()
+        start = line_ends[previous_end_line - 1] if previous_end_line else 0
+        previous_end_line = line_no
+        if ticket_id not in new_amounts:
+            continue
+        end = line_ends[line_no - 1] if line_no <= len(line_ends) else len(data)
+        record = data[start:end]
+        # The field span must not absorb the record terminator; whatever is
+        # trimmed here is re-emitted verbatim by the join below.
+        stripped = record.rstrip(b"\r\n")
+        record_end = start + len(stripped)
+        record = stripped
+        rewired, ok = _replace_field_at(record, delimiter, amount_pos,
+                                        new_amounts[ticket_id])
+        if not ok:
+            raise CsvProblem("parse", f"原件第 {line_no} 行无法定位 amount 字段")
+        replacements.append((start, record_end, rewired))
+
+    if not replacements:
+        return parsed.raw_bytes
+    out = []
+    cursor = 0
+    for start, end, rewired in replacements:
+        out.append(data[cursor:start])
+        out.append(rewired)
+        cursor = end
+    out.append(data[cursor:])
+    return prefix + b"".join(out)
+
+
+def _replace_field_at(record, delimiter, field_index, value):
+    """Replace one RFC4180 field inside a record, in place.
+
+    ``record`` is the raw bytes of one CSV record (which may contain quoted
+    newlines).  Quoted fields are skipped as units so a delimiter inside
+    quotes never shifts the field index.
+    """
+    spans = []
+    cursor = 0
+    length = len(record)
+    while cursor <= length:
+        start = cursor
+        if cursor < length and record[cursor:cursor + 1] == b'"':
+            cursor += 1
+            while True:
+                quote = record.find(b'"', cursor)
+                if quote < 0:
+                    return record, False
+                if record[quote + 1:quote + 2] == b'"':
+                    cursor = quote + 2
+                    continue
+                cursor = quote + 1
+                break
+        sep = record.find(delimiter, cursor)
+        end = length if sep < 0 else sep
+        spans.append((start, end))
+        if sep < 0:
+            break
+        cursor = sep + 1
+    if field_index >= len(spans):
+        return record, False
+    start, end = spans[field_index]
+    encoded = value.encode("utf-8")
+    if (
+        record[start:start + 1] == b'"'
+        or any(ch in value for ch in ',"\r\n')
+    ):
+        # Preserve the explicit choice to quote this field (and RFC4180
+        # escaping for any quotes in the value), even though the replacement
+        # is always a plain integer.
+        encoded = b'"' + encoded.replace(b'"', b'""') + b'"'
+    return record[:start] + encoded + record[end:], True
 
 
 def _normalise_int(value):

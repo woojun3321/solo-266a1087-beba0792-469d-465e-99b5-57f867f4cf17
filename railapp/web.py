@@ -223,7 +223,52 @@ def create_app(config=None):
             abort(404)
         if detail["current_rev"] == 0:
             abort(404)
-        return render_template("day.html", detail=detail)
+        checked_rev = request.args.get("rev")
+        try:
+            corrections = service.corrections(day, checked_rev or None)
+        except AppError:
+            corrections = None
+        return render_template("day.html", detail=detail, corrections=corrections)
+
+    @app.post("/days/<day>/corrections")
+    def submit_corrections_page(day):
+        upload = request.files.get("file")
+        if upload is None:
+            return _correction_error_page(
+                day,
+                AppError("请选择要上传的更正 CSV 文件", code="missing_file"),
+            )
+        raw = upload.read(convert.MAX_FILE_BYTES + 1)
+        if len(raw) > convert.MAX_FILE_BYTES:
+            return _correction_error_page(
+                day,
+                AppError("文件超过 1 MB 上限", status=413, code="file_too_large"),
+            )
+        checked_rev = request.form.get("checked_rev")
+        try:
+            status, payload = service.submit_corrections(day, checked_rev, raw)
+        except AppError as err:
+            return _correction_error_page(day, err)
+        return redirect(url_for("day_page", day=day), code=303)
+
+    def _correction_error_page(day, err):
+        try:
+            detail = service.day_detail(day)
+        except AppError:
+            abort(404)
+        try:
+            corrections = service.corrections(day, request.form.get("checked_rev") or None)
+        except AppError:
+            corrections = None
+        return (
+            render_template(
+                "day.html",
+                detail=detail,
+                corrections=corrections,
+                correction_error=err,
+            ),
+            err.status,
+        )
 
     # ------------------------------------------------------------------
     # API
@@ -270,6 +315,22 @@ def create_app(config=None):
     @app.get("/api/days/<day>")
     def api_day(day):
         return jsonify(service.day_detail(day))
+
+    @app.get("/api/days/<day>/corrections")
+    def api_day_corrections(day):
+        return jsonify(service.corrections(day, request.args.get("rev") or None))
+
+    @app.post("/api/days/<day>/corrections")
+    def api_submit_corrections(day):
+        upload = request.files.get("file")
+        if upload is None:
+            raise AppError("请选择要上传的更正 CSV 文件", code="missing_file")
+        raw = upload.read(convert.MAX_FILE_BYTES + 1)
+        if len(raw) > convert.MAX_FILE_BYTES:
+            raise AppError("文件超过 1 MB 上限", status=413, code="file_too_large")
+        checked_rev = request.form.get("checked_rev") or request.form.get("rev")
+        status, payload = service.submit_corrections(day, checked_rev, raw)
+        return jsonify(payload), status
 
     @app.get("/api/contracts")
     def api_contracts():

@@ -6,9 +6,10 @@
   <p class="muted">当前修订：<strong>r{{ detail.current_rev }}</strong>。三个文件始终以同一修订号成组下载。</p>
   {% if detail.revisions %}
   <table class="grid">
-    <thead><tr><th>修订</th><th>发布时间</th><th>数据行</th><th>原件</th><th>结算 v</th><th>客流 v</th><th>下载</th></tr></thead>
+    <thead><tr><th>修订</th><th>发布时间</th><th>数据行</th><th>原件</th><th>结算 v</th><th>客流 v</th><th>本次更正</th><th>下载</th></tr></thead>
     <tbody>
     {% for rev in detail.revisions %}
+      {% set rev_corrections = (detail.corrections_by_rev or {}).get(rev.rev, []) %}
       <tr{% if rev.rev == detail.current_rev %} class="current"{% endif %}>
         <td><strong>r{{ rev.rev }}</strong>{% if rev.rev == detail.current_rev %} <span class="tag">当前</span>{% endif %}</td>
         <td>{{ rev.created_at }}</td>
@@ -16,10 +17,24 @@
         <td title="{{ rev.original.sha256 }}">{{ rev.original.name }}<br><span class="muted mono">{{ rev.original.sha256[:12] }}… · {{ rev.original.size }} B</span></td>
         <td>v{{ rev.downstreams.settlement.contract_version }}<br><span class="muted mono">{{ rev.downstreams.settlement.sha256[:12] }}…</span></td>
         <td>v{{ rev.downstreams.ridership.contract_version }}<br><span class="muted mono">{{ rev.downstreams.ridership.sha256[:12] }}…</span></td>
+        <td>
+          {% if rev_corrections %}
+          <ul class="correction-list">
+            {% for item in rev_corrections %}
+            <li>
+              <span class="mono">{{ item.ticket_id }}</span>
+              <span class="muted">（核对 r{{ item.checked_rev }}）</span>
+              <span class="mono">{{ item.checked_amount }} → {{ item.new_amount }}</span>
+            </li>
+            {% endfor %}
+          </ul>
+          {% else %}—{% endif %}
+        </td>
         <td class="actions">
           <a class="button small" href="{{ url_for('download', day=detail.day, rev=rev.rev, kind='settlement') }}">结算</a>
           <a class="button small" href="{{ url_for('download', day=detail.day, rev=rev.rev, kind='ridership') }}">客流</a>
           <a class="button small ghost" href="{{ url_for('download', day=detail.day, rev=rev.rev, kind='original') }}">原件</a>
+          <a class="button small ghost" href="{{ url_for('day_page', day=detail.day, rev=rev.rev) }}#corrections">核对此版</a>
         </td>
       </tr>
     {% endfor %}
@@ -48,5 +63,102 @@
     {% endfor %}
   </div>
 </section>
+
+{% set correction_rev = corrections.checked_rev if corrections else detail.current_rev %}
+{% set previous = corrections.previous if corrections else {} %}
+<section class="panel" id="corrections">
+  <h2>核对时修订 <span class="mono">r{{ correction_rev }}</span> 的票额更正</h2>
+  <p class="muted">
+    上传只含 <code>ticket_id,amount</code> 两列的更正 CSV，金额为<strong>整数分</strong>。
+    拟改票号须在更正表、所选原件（r{{ correction_rev }}）和当前正式原件中都恰好出现一次；
+    若同日已换版，只要乘客编号与金额仍与所选原件一致，就在当前原件上改金额，其余内容保持不变。
+  </p>
+
+  {% if correction_error %}
+  <div class="alert danger" role="alert">
+    <strong>{{ correction_error.message }}</strong>
+    {% if correction_error.details and correction_error.details.ticket_ids %}
+    <p>问题票号：<span class="mono">{{ correction_error.details.ticket_ids | join('、') }}</span></p>
+    {% endif %}
+    {% if correction_error.details and correction_error.details.issues %}
+    <table class="grid compact">
+      <thead><tr><th>票号</th><th>原因</th></tr></thead>
+      <tbody>
+      {% for issue in correction_error.details.issues %}
+        <tr>
+          <td class="mono">{{ issue.ticket_id or '—' }}</td>
+          <td>{{ issue.message or issue.reason }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  {% if corrections and not corrections.available %}
+  <p class="empty">{{ corrections.reason }}</p>
+  {% elif corrections %}
+  <form method="post" action="{{ url_for('submit_corrections_page', day=detail.day) }}"
+        enctype="multipart/form-data" class="upload-form">
+    <input type="hidden" name="checked_rev" value="{{ correction_rev }}">
+    <div class="table-scroll">
+      <table class="grid correction-table">
+        <thead>
+          <tr>
+            <th>票号</th><th>乘客</th><th>核对时金额</th><th>最近更正</th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for entry in corrections.entries %}
+          {% set prior = previous.get(entry.ticket_id) %}
+          <tr{% if entry.duplicate %} class="row-bad"{% endif %}>
+            <td class="mono">{{ entry.ticket_id }}{% if entry.duplicate %} <span class="tag">重复</span>{% endif %}</td>
+            <td class="mono">{{ entry.passenger_id }}</td>
+            <td class="mono">{{ entry.amount if entry.amount is not none else '非法整数' }}</td>
+            <td class="mono">
+              {% if prior %}
+                {{ prior.checked_amount }} → {{ prior.new_amount }}
+                <span class="muted">（r{{ prior.rev }}）</span>
+              {% else %}—{% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="field">
+      <label for="correction-file">更正 CSV（ticket_id,amount；金额为整数分，≤ 1 MB）</label>
+      <input type="file" id="correction-file" name="file" accept=".csv,text/csv" required>
+    </div>
+    <div class="form-actions">
+      <button type="submit" class="button primary">应用更正并发布新修订</button>
+    </div>
+  </form>
+  {% endif %}
+
+  {% if detail.corrections %}
+  <h3>更正记录</h3>
+  <table class="grid compact">
+    <thead><tr><th>票号</th><th>乘客</th><th>核对时金额</th><th>更正后金额</th><th>核对修订</th><th>发布修订</th><th>时间</th></tr></thead>
+    <tbody>
+    {% for record in detail.corrections %}
+      <tr>
+        <td class="mono">{{ record.ticket_id }}</td>
+        <td class="mono">{{ record.passenger_id }}</td>
+        <td class="mono">{{ record.checked_amount }}</td>
+        <td class="mono">{{ record.new_amount }}</td>
+        <td>r{{ record.checked_rev }}</td>
+        <td>r{{ record.rev }}</td>
+        <td>{{ record.created_at }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>
 {% endif %}
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='app.js') }}"></script>
 {% endblock %}

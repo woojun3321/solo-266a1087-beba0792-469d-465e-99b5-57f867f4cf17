@@ -44,12 +44,29 @@ def _check_day(day):
     return day
 
 
+
 def _safe_name(name):
     name = (name or "").replace("\\", "/").split("/")[-1].strip()
     name = "".join(ch for ch in name if ch.isprintable() and ch not in "\r\n")
     if not name:
         name = "tickets.csv"
     return name[:255]
+
+
+def _corrections_by_rev(records):
+    """Group correction events by the revision that published them."""
+    grouped = {}
+    for record in records:
+        grouped.setdefault(record["rev"], []).append(
+            {
+                "ticket_id": record["ticket_id"],
+                "passenger_id": record["passenger_id"],
+                "checked_rev": record["checked_rev"],
+                "checked_amount": record["checked_amount"],
+                "new_amount": record["new_amount"],
+            }
+        )
+    return grouped
 
 
 def _publication_payload(row):
@@ -83,6 +100,87 @@ def _publication_payload(row):
             kind: f"/download/{row['day']}/{row['rev']}/{kind}" for kind in KINDS
         },
     }
+
+
+def _check_rev(rev):
+    """Accept an integer or numeric string revision; reject everything else."""
+    if isinstance(rev, bool):
+        raise AppError("修订号必须是正整数", code="invalid_rev")
+    try:
+        value = int(rev)
+    except (TypeError, ValueError):
+        raise AppError("修订号必须是正整数", code="invalid_rev") from None
+    if str(value) != str(rev).strip() or value < 1:
+        raise AppError("修订号必须是正整数", code="invalid_rev")
+    return value
+
+
+def _correction_issue(ticket_id, reason, message):
+    return {
+        "ticket_id": ticket_id,
+        "reason": reason,
+        "message": message,
+    }
+
+
+def _invalid_correction(issues):
+    return Unprocessable(
+        "更正表存在问题票号，整表拒绝",
+        code="correction_rejected",
+        details={
+            "kind": "invalid_selection",
+            "ticket_ids": sorted(
+                {issue["ticket_id"] for issue in issues if issue["ticket_id"]}
+            ),
+            "issues": issues,
+        },
+    )
+
+
+def _insert_publication(conn, *, day, rev, original_name, original_size,
+                        original_sha256, outputs, contracts, row_count,
+                        created_at):
+    """Insert one immutable revision and advance the day pointer.
+
+    ``outputs`` maps downstream -> ``(sha256, size)``; ``contracts`` maps
+    downstream -> the frozen contract snapshot.  The caller's transaction owns
+    atomicity: the row and the pointer are always committed together.
+    """
+    conn.execute(
+        """INSERT INTO publications
+           (day, rev, original_name, original_size, original_sha256,
+            settlement_sha256, settlement_size, ridership_sha256, ridership_size,
+            settlement_fingerprint, ridership_fingerprint,
+            settlement_version, ridership_version,
+            settlement_columns, ridership_columns, row_count, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            day,
+            rev,
+            original_name,
+            original_size,
+            original_sha256,
+            outputs["settlement"][0],
+            outputs["settlement"][1],
+            outputs["ridership"][0],
+            outputs["ridership"][1],
+            contracts["settlement"]["fingerprint"],
+            contracts["ridership"]["fingerprint"],
+            contracts["settlement"]["version"],
+            contracts["ridership"]["version"],
+            json.dumps(contracts["settlement"]["columns"], ensure_ascii=False),
+            json.dumps(contracts["ridership"]["columns"], ensure_ascii=False),
+            row_count,
+            created_at,
+        ),
+    )
+    conn.execute(
+        """INSERT INTO days (day, current_rev, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(day) DO UPDATE SET
+               current_rev = excluded.current_rev,
+               updated_at = excluded.updated_at""",
+        (day, rev, created_at),
+    )
 
 
 def _preview_public_payload(preview):
@@ -296,46 +394,21 @@ class Service:
                 # Blobs are durable; now commit the row + pointer atomically.
                 new_rev = current_rev + 1
                 created_at = db.iso(db.utcnow())
-                settlement_cols = json.dumps(result["contracts"]["settlement"]["columns"], ensure_ascii=False)
-                ridership_cols = json.dumps(result["contracts"]["ridership"]["columns"], ensure_ascii=False)
-                conn.execute(
-                    """INSERT INTO publications
-                       (day, rev, original_name, original_size, original_sha256,
-                        settlement_sha256, settlement_size, ridership_sha256, ridership_size,
-                        settlement_fingerprint, ridership_fingerprint,
-                        settlement_version, ridership_version,
-                        settlement_columns, ridership_columns, row_count, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        day,
-                        new_rev,
-                        preview["original_name"],
-                        preview["original_size"],
-                        preview["original_sha256"],
-                        outputs["settlement"][0],
-                        outputs["settlement"][1],
-                        outputs["ridership"][0],
-                        outputs["ridership"][1],
-                        result["contracts"]["settlement"]["fingerprint"],
-                        result["contracts"]["ridership"]["fingerprint"],
-                        result["contracts"]["settlement"]["version"],
-                        result["contracts"]["ridership"]["version"],
-                        settlement_cols,
-                        ridership_cols,
-                        parsed.row_count,
-                        created_at,
-                    ),
+                _insert_publication(
+                    conn,
+                    day=day,
+                    rev=new_rev,
+                    original_name=preview["original_name"],
+                    original_size=preview["original_size"],
+                    original_sha256=preview["original_sha256"],
+                    outputs={
+                        name: (outputs[name][0], outputs[name][1])
+                        for name in domain.DOWNSTREAM_ORDER
+                    },
+                    contracts=result["contracts"],
+                    row_count=parsed.row_count,
+                    created_at=created_at,
                 )
-                if current_rev == 0:
-                    conn.execute(
-                        "INSERT INTO days (day, current_rev, updated_at) VALUES (?, ?, ?)",
-                        (day, new_rev, created_at),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE days SET current_rev = ?, updated_at = ? WHERE day = ?",
-                        (new_rev, created_at, day),
-                    )
                 conn.execute(
                     "UPDATE previews SET consumed_at = ? WHERE id = ?",
                     (created_at, preview_id),
@@ -347,6 +420,357 @@ class Service:
             return 201, _publication_payload(row)
         finally:
             conn.close()
+
+    # ------------------------------------------------------------------
+    # corrections
+    # ------------------------------------------------------------------
+    def corrections(self, day, checked_rev=None):
+        """The checked-time ticket selection shown on the day detail page.
+
+        ``checked_rev`` is the revision the operator was looking at; it
+        defaults to the day's current revision.  Amounts, passenger ids and
+        the per-ticket occurrence count come from that immutable original, so
+        they are exactly what was checked.  A file without the required
+        columns is reported as ``available: false`` rather than guessed at.
+        """
+        day = _check_day(day)
+        conn = self.conn_factory()
+        try:
+            current_rev = db.day_revision(conn, day)
+            if current_rev == 0:
+                raise NotFound("该日尚无可更正的发布版本", code="no_revision")
+            if checked_rev is None:
+                checked_rev = current_rev
+            else:
+                checked_rev = _check_rev(checked_rev)
+            publication = db.get_publication(conn, day, checked_rev)
+            if publication is None:
+                raise NotFound("该日该修订号不存在", code="revision_not_found")
+            original_bytes = self.store.read_bytes(publication["original_sha256"])
+            try:
+                parsed = convert.parse_csv_bytes(original_bytes)
+            except convert.CsvProblem:
+                raise Unavailable(
+                    "该修订原件无法再次解析，无法提供更正", code="original_unreadable"
+                ) from None
+            page = convert.corrections_page(day, checked_rev, parsed)
+            records = db.list_corrections(conn, day)
+        finally:
+            conn.close()
+        # Only corrections that were made *from* this checked revision are
+        # relevant to the operator's current view; anything else would show a
+        # new amount that does not correspond to the r{checked_rev} column.
+        previous = {
+            record["ticket_id"]: {
+                "checked_amount": record["checked_amount"],
+                "new_amount": record["new_amount"],
+                "checked_rev": record["checked_rev"],
+                "rev": record["rev"],
+            }
+            for record in records
+            if record["checked_rev"] == checked_rev
+        }
+        if page is None:
+            return {
+                "day": day,
+                "checked_rev": checked_rev,
+                "current_rev": current_rev,
+                "available": False,
+                "reason": "原件缺少 ticket_id、passenger_id 或 amount 列，无法按票更正",
+                "entries": [],
+                "previous": previous,
+            }
+        return {
+            "day": day,
+            "checked_rev": checked_rev,
+            "current_rev": current_rev,
+            "available": True,
+            "reason": None,
+            "entries": page.entries,
+            "previous": previous,
+        }
+
+    def submit_corrections(self, day, checked_rev, raw_bytes):
+        """Apply an amount-correction sheet on top of the current original.
+
+        ``checked_rev`` is the revision the operator was reviewing on the day
+        page.  The sheet's tickets must each appear exactly once in the sheet,
+        that revision's original and the current official original; passenger
+        id and (checked) amount must also still match in the current original.
+        Any problem rejects the whole sheet and names the offending tickets.
+
+        The rewritten original plus both downstream files converted with the
+        current contracts are published as one new revision.  All validation
+        and conversion happens before the write transaction, so a failure
+        leaves the current official revision and corrections untouched.
+        """
+        day = _check_day(day)
+        if checked_rev in (None, ""):
+            conn = self.conn_factory()
+            try:
+                checked_rev = db.day_revision(conn, day)
+            finally:
+                conn.close()
+            if checked_rev == 0:
+                raise NotFound("该日尚无可更正的发布版本", code="no_revision")
+        checked_rev = _check_rev(checked_rev)
+        try:
+            items = convert.parse_corrections(raw_bytes)
+        except convert.CsvProblem as problem:
+            raise Unprocessable(
+                problem.message, code="batch_rejected", details=problem.to_dict()
+            ) from None
+        except convert.CorrectionProblem as problem:
+            raise Unprocessable(
+                problem.message,
+                code="batch_rejected" if problem.kind == "bad_header" else "correction_rejected",
+                details=problem.to_dict(),
+            ) from None
+
+        sheet_ids = [item["ticket_id"] for item in items]
+        new_amounts = {item["ticket_id"]: item["amount"] for item in items}
+
+        parsed_cache = {}
+        conn = self.conn_factory()
+        try:
+            for _attempt in range(8):
+                try:
+                    return self._publish_correction_once(
+                        conn, day, checked_rev, sheet_ids, new_amounts,
+                        parsed_cache,
+                    )
+                except Conflict as conflict:
+                    if conflict.code == "stale_day_revision":
+                        continue
+                    raise
+            raise Conflict(
+                "该日更正并发冲突，请重新打开详情页后再更正",
+                code="stale_day_revision",
+            )
+        finally:
+            conn.close()
+
+    def _publish_correction_once(self, conn, day, checked_rev, sheet_ids,
+                                 new_amounts, parsed_cache):
+        current_rev, current_pub, contracts, checked_page, result = (
+            self._prepare_correction(
+                conn, day, checked_rev, sheet_ids, new_amounts, parsed_cache
+            )
+        )
+        corrected_bytes, corrected_parsed, outputs = result
+
+        # Blobs are durable before the revision commit decides success.  A
+        # lost race leaves unreferenced blobs only; the official state and the
+        # correction history are untouched until the transaction commits.
+        self.store.put_bytes(corrected_bytes)
+        for name in domain.DOWNSTREAM_ORDER:
+            digest, _size, data = outputs[name]
+            if not self.store.exists(digest):
+                self.store.put_bytes(data)
+            if not self.store.exists(digest):
+                raise Unavailable("更正文件写入失败，已取消发布")
+
+        with db.transaction(conn, immediate=True):
+            locked_rev = db.day_revision(conn, day)
+            if locked_rev != current_rev:
+                raise Conflict(
+                    "该日在更正期间已发布新版本，正在重试",
+                    code="stale_day_revision",
+                )
+            new_rev = current_rev + 1
+            created_at = db.iso(db.utcnow())
+            _insert_publication(
+                conn,
+                day=day,
+                rev=new_rev,
+                original_name=current_pub["original_name"],
+                original_size=len(corrected_bytes),
+                original_sha256=hashlib.sha256(corrected_bytes).hexdigest(),
+                outputs={
+                    name: (outputs[name][0], outputs[name][1])
+                    for name in domain.DOWNSTREAM_ORDER
+                },
+                contracts=contracts,
+                row_count=corrected_parsed.row_count,
+                created_at=created_at,
+            )
+            for ticket_id in new_amounts:
+                db.insert_correction(
+                    conn,
+                    day=day,
+                    rev=new_rev,
+                    ticket_id=ticket_id,
+                    passenger_id=checked_page.passengers[ticket_id],
+                    checked_rev=checked_rev,
+                    checked_amount=checked_page.amounts[ticket_id],
+                    new_amount=new_amounts[ticket_id],
+                    created_at=created_at,
+                )
+            row = db.get_publication(conn, day, new_rev)
+        return 201, _publication_payload(row)
+
+    def _prepare_correction(self, conn, day, checked_rev, sheet_ids,
+                            new_amounts, parsed_cache=None):
+        """Validate the correction sheet against a read snapshot.
+
+        Returns everything needed to publish, with ``result`` set to
+        ``(corrected_bytes, corrected_parsed, outputs)``.  Raises ``Conflict``
+        with a retryable code when a racing publish only touched tickets this
+        sheet does not correct.
+        """
+        conn.execute("BEGIN")
+        try:
+            current_rev = db.day_revision(conn, day)
+            current_pub = (
+                db.get_publication(conn, day, current_rev) if current_rev else None
+            )
+            checked_pub = db.get_publication(conn, day, checked_rev)
+            contracts = db.get_contracts(conn)
+        finally:
+            conn.execute("COMMIT")
+        if checked_pub is None:
+            raise NotFound("核对时的修订号不存在，请重新打开详情页", code="revision_not_found")
+        if current_pub is None:
+            raise NotFound("该日尚无可更正的发布版本", code="no_revision")
+
+        checked_page = self._correction_page(day, checked_pub, "核对时", parsed_cache)
+        current_page = self._correction_page(day, current_pub, "当前", parsed_cache)
+
+        # Every corrected ticket must be exactly once in the sheet (checked by
+        # parse_corrections), the chosen original and the current original.
+        issues = []
+        for ticket_id in sheet_ids:
+            missing = []
+            duplicate = []
+            if not checked_page.counts.get(ticket_id):
+                missing.append("所选原件")
+            elif checked_page.counts[ticket_id] > 1:
+                duplicate.append("所选原件")
+            if not current_page.counts.get(ticket_id):
+                missing.append("当前正式原件")
+            elif current_page.counts[ticket_id] > 1:
+                duplicate.append("当前正式原件")
+            if missing:
+                issues.append(
+                    _correction_issue(
+                        ticket_id, "unknown_ticket",
+                        f"票号在当前原件中不存在：{'、'.join(missing)}",
+                    )
+                )
+            if duplicate:
+                issues.append(
+                    _correction_issue(
+                        ticket_id, "duplicate_ticket",
+                        f"票号在以下原件中出现不止一次：{'、'.join(duplicate)}",
+                    )
+                )
+            if missing or duplicate:
+                continue
+            if checked_page.amounts.get(ticket_id) is None:
+                issues.append(
+                    _correction_issue(ticket_id, "invalid_amount",
+                                      "所选原件的金额不是合法整数")
+                )
+            elif current_page.amounts.get(ticket_id) is None:
+                issues.append(
+                    _correction_issue(ticket_id, "invalid_amount",
+                                      "当前原件的金额不是合法整数")
+                )
+            elif (
+                current_page.passengers.get(ticket_id)
+                != checked_page.passengers.get(ticket_id)
+            ):
+                issues.append(
+                    _correction_issue(ticket_id, "passenger_changed",
+                                      "乘客编号与核对时不一致")
+                )
+            elif (
+                current_page.amounts.get(ticket_id)
+                != checked_page.amounts.get(ticket_id)
+            ):
+                issues.append(
+                    _correction_issue(ticket_id, "amount_changed",
+                                      "金额与核对时不一致")
+                )
+        if issues:
+            raise _invalid_correction(issues)
+
+        # ----- 3. build and verify the corrected original ------------------
+        try:
+            corrected_bytes = convert.rewrite_amounts(current_page.parsed, new_amounts)
+            corrected_parsed = convert.parse_csv_bytes(corrected_bytes)
+        except convert.CsvProblem as problem:
+            raise Unprocessable(
+                "更正后的原件无法解析",
+                code="correction_rejected",
+                details=problem.to_dict(),
+            ) from None
+        corrected_page = convert.corrections_page(day, current_rev, corrected_parsed)
+        if corrected_page is None:
+            raise Unprocessable(
+                "更正后的原件不满足可更正条件", code="correction_rejected"
+            )
+        verification = []
+        for ticket_id, amount in new_amounts.items():
+            if (
+                corrected_page.counts.get(ticket_id) != 1
+                or corrected_page.amounts.get(ticket_id) != amount
+                or corrected_page.passengers.get(ticket_id)
+                != current_page.passengers.get(ticket_id)
+            ):
+                verification.append(
+                    _correction_issue(ticket_id, "rewrite_failed",
+                                      "金额改写后校验失败")
+                )
+        if verification:
+            raise _invalid_correction(verification)
+
+        # ----- 4. convert with the current contracts -----------------------
+        outputs = {}
+        for name in domain.DOWNSTREAM_ORDER:
+            outcome = convert.convert(corrected_parsed, contracts[name]["columns"])
+            if outcome["status"] != "ok":
+                raise Unprocessable(
+                    f"{domain.label_for(name)} 契约与更正后的原件不兼容，无法发布",
+                    code="incompatible",
+                    details={
+                        "downstream": name,
+                        "missing_columns": outcome.get("missing_columns", []),
+                        "issues": outcome.get("issues", []),
+                    },
+                )
+            outputs[name] = (
+                outcome["output_sha256"],
+                len(outcome["output_bytes"]),
+                outcome["output_bytes"],
+            )
+        return (
+            current_rev,
+            current_pub,
+            contracts,
+            checked_page,
+            (corrected_bytes, corrected_parsed, outputs),
+        )
+
+    def _correction_page(self, day, publication, label, parsed_cache=None):
+        parsed = (parsed_cache or {}).get(publication["original_sha256"])
+        if parsed is None:
+            original_bytes = self.store.read_bytes(publication["original_sha256"])
+            try:
+                parsed = convert.parse_csv_bytes(original_bytes)
+            except convert.CsvProblem:
+                raise Unavailable(
+                    f"{label}原件无法再次解析，无法更正", code="original_unreadable"
+                ) from None
+            if parsed_cache is not None:
+                parsed_cache[publication["original_sha256"]] = parsed
+        page = convert.corrections_page(day, publication["rev"], parsed)
+        if page is None:
+            raise Unprocessable(
+                f"{label}原件缺少 ticket_id、passenger_id 或 amount 列，无法按票更正",
+                code="correction_unavailable",
+            )
+        return page
 
     # ------------------------------------------------------------------
     # reads
@@ -363,10 +787,24 @@ class Service:
         conn = self.conn_factory()
         try:
             revisions = db.list_publications(conn, day)
+            corrections = db.list_corrections(conn, day)
             return {
                 "day": day,
                 "current_rev": db.day_revision(conn, day),
                 "revisions": [_publication_payload(r) for r in revisions],
+                "corrections": [
+                    {
+                        "ticket_id": row["ticket_id"],
+                        "passenger_id": row["passenger_id"],
+                        "checked_amount": row["checked_amount"],
+                        "new_amount": row["new_amount"],
+                        "checked_rev": row["checked_rev"],
+                        "rev": row["rev"],
+                        "created_at": row["created_at"],
+                    }
+                    for row in corrections
+                ],
+                "corrections_by_rev": _corrections_by_rev(corrections),
             }
         finally:
             conn.close()

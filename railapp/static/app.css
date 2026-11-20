@@ -185,3 +185,7 @@ table.compact th, table.compact td { padding: 0.3rem 0.5rem; font-size: 0.83rem;
   font-size: 0.84rem;
 }
 .chip:hover { background: #dfe9fb; }
+
+.correction-list { margin: 0; padding-left: 1rem; }
+.correction-list li { line-height: 1.5; }
+table.grid td ul.correction-list { white-space: normal; }

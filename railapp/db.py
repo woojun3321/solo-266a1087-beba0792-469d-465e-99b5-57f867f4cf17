@@ -60,6 +60,22 @@ CREATE TABLE IF NOT EXISTS previews (
     consumed_at            TEXT
 );
 
+CREATE TABLE IF NOT EXISTS corrections (
+    -- Append-only log: one row per corrected ticket in the revision that
+    -- published it.  Keeping every event (instead of only the latest amount)
+    -- lets the day page show, revision by revision, what was checked and what
+    -- the new amount became.
+    day             TEXT NOT NULL,
+    rev             INTEGER NOT NULL,
+    ticket_id       TEXT NOT NULL,
+    passenger_id    TEXT NOT NULL,
+    checked_rev     INTEGER NOT NULL,
+    checked_amount  TEXT NOT NULL,
+    new_amount      TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    PRIMARY KEY (day, rev, ticket_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_publications_day ON publications(day, rev);
 CREATE INDEX IF NOT EXISTS idx_previews_expiry ON previews(expires_at);
 """
@@ -234,6 +250,42 @@ def purge_expired_previews(conn, now=None):
     if ids:
         conn.executemany("DELETE FROM previews WHERE id = ?", [(i,) for i in ids])
     return ids
+
+
+def list_corrections(conn, day):
+    rows = conn.execute(
+        "SELECT * FROM corrections WHERE day = ? ORDER BY rev, ticket_id", (day,)
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def latest_corrections(conn, day):
+    """Latest correction event per ticket, keyed by ticket id."""
+    latest = {}
+    for row in list_corrections(conn, day):
+        latest[row["ticket_id"]] = row
+    return latest
+
+
+def insert_correction(conn, *, day, rev, ticket_id, passenger_id, checked_rev,
+                      checked_amount, new_amount, created_at):
+    """Append one correction event in the same transaction as its revision."""
+    conn.execute(
+        """INSERT INTO corrections (day, rev, ticket_id, passenger_id,
+                                    checked_rev, checked_amount, new_amount,
+                                    created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            day,
+            rev,
+            ticket_id,
+            passenger_id,
+            checked_rev,
+            checked_amount,
+            new_amount,
+            created_at,
+        ),
+    )
 
 
 def wait_for_write_lock(conn, attempts=200, delay=0.05):
